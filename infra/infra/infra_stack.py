@@ -1,11 +1,12 @@
 from aws_cdk import (
     Stack,
     RemovalPolicy,
+    CfnOutput,
     aws_s3 as s3
 )
 from constructs import Construct
 
-class InfraStack(Stack):
+class AdPipelineStack(Stack):
 
     def __init__(self, scope: Construct, construct_id: str, **kwargs) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -26,4 +27,10 @@ class InfraStack(Stack):
                 auto_delete_objects=True,
                 encryption=s3.BucketEncryption.S3_MANAGED,
                 enforce_ssl=True,
+            )
+            CfnOutput(
+                self,
+                f"{name}BucketOutput",
+                value=self.buckets[name.lower()].bucket_name,
+                description=f"Name of the {name} bucket"
             )

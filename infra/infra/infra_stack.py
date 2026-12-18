@@ -2,6 +2,7 @@ from aws_cdk import (
     Stack,
     RemovalPolicy,
     CfnOutput,
+    aws_lambda as _lambda,
     aws_s3 as s3
 )
 from constructs import Construct
@@ -28,9 +29,29 @@ class AdPipelineStack(Stack):
                 encryption=s3.BucketEncryption.S3_MANAGED,
                 enforce_ssl=True,
             )
+
             CfnOutput(
                 self,
                 f"{name}BucketOutput",
                 value=self.buckets[name.lower()].bucket_name,
                 description=f"Name of the {name} bucket"
             )
+
+        # Ingest: lands raw ad-platform JSON in the raw zone
+        ingest_fn = _lambda.Function(
+            self,
+            "IngestFunction",
+            runtime=_lambda.Runtime.PYTHON_3_13,
+            handler="handler.handler",
+            code=_lambda.Code.from_asset("../lambdas/ingest"),
+            environment={
+                "RAW_BUCKET": self.buckets["raw"].bucket_name
+            }
+        )
+
+        self.buckets['raw'].grant_write(ingest_fn)
+        CfnOutput(
+            self,
+            "IngestFunctionName",
+            value=ingest_fn.function_name
+        )

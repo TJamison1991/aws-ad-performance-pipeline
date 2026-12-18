@@ -3,7 +3,8 @@ from aws_cdk import (
     RemovalPolicy,
     CfnOutput,
     aws_lambda as _lambda,
-    aws_s3 as s3
+    aws_s3 as s3,
+    Duration
 )
 from constructs import Construct
 
@@ -44,6 +45,7 @@ class AdPipelineStack(Stack):
             runtime=_lambda.Runtime.PYTHON_3_13,
             handler="handler.handler",
             code=_lambda.Code.from_asset("../lambdas/ingest"),
+            timeout=Duration.seconds(60),
             environment={
                 "RAW_BUCKET": self.buckets["raw"].bucket_name
             }

@@ -18,12 +18,12 @@ flowchart LR
 
     subgraph SF[Step Functions: daily run]
         direction LR
-        L[Lambda: ingest<br/>pull raw ad data] --> GN[Glue: normalize<br/>PySpark → Parquet]:::wip
+        L[Lambda: ingest<br/>pull raw ad data] --> GN[Glue: normalize<br/>PySpark → Parquet]
         GN --> GV[Glue: validate<br/>data quality checks]:::planned
     end
 
     L --> RAW[(S3 raw zone<br/>JSON by platform/date)]
-    GN --> PROC[(S3 processed zone<br/>partitioned Parquet)]:::wip
+    GN --> PROC[(S3 processed zone<br/>partitioned Parquet)]
     GV --> REP[(S3 reports zone<br/>results + quarantine)]
 
     PROC --> ATH[Athena + Glue Data Catalog]:::planned
@@ -43,8 +43,8 @@ flowchart LR
 | Phase | Component | Status |
 |---|---|---|
 | 1 | CDK stack: three-zone S3 data lake with encryption, SSL-only access, blocked public access, one-command teardown | ✅ Done |
-| 2 | Ingest Lambda writing Hive-partitioned raw JSON; idempotent reruns; 13-week historical backfill (1,104 files) | ✅ Done |
-| 3 | Normalization: prototyped in pandas, ported to PySpark and verified locally in the official AWS Glue 5.0 Docker image | 🔄 In progress: deploying as a Glue job |
+| 2 | Ingest Lambda writing Hive-partitioned raw JSON; idempotent reruns; 13-week historical backfill (1,092 files) | ✅ Done |
+| 3 | Normalization: prototyped in pandas, ported to PySpark, verified in the official AWS Glue 5.0 Docker image, deployed as a Glue 5.0 job via CDK. Cloud and local output reconciled to the row (4,049 rows) | ✅ Done |
 | 4 | Data quality checks: built and verified locally in pandas | 🔄 Porting to Glue |
 | 5 | Step Functions orchestration, EventBridge schedule, SNS alerts | ⏳ Planned |
 | 6 | Glue Data Catalog, Athena views, Tableau dashboard | ⏳ Planned |
@@ -79,6 +79,17 @@ s3://<raw-bucket>/
 
 - **Hive-style partitions (`dt=`)** let Glue and Athena treat the date as a column and skip partitions a query doesn't need, which keeps queries fast and cheap.
 - **Idempotent keys**: each file's path is built from platform + date + client, so re-ingesting a day overwrites the same files instead of creating duplicates.
+
+The Glue job writes the unified table to the processed zone as Parquet, partitioned by platform and date:
+
+```
+s3://<processed-bucket>/ad_performance/
+├── platform=meta/report_date=2026-08-17/part-....snappy.parquet
+├── platform=google/report_date=2026-08-17/part-....snappy.parquet
+└── platform=tiktok/report_date=2026-08-17/part-....snappy.parquet
+```
+
+Each table gets its own folder (`ad_performance/`) rather than the bucket root, which leaves room for more tables and gives Athena a clean table location.
 
 ---
 
@@ -158,12 +169,13 @@ The sample data contains realistic problems. The checks found all of them:
 ## Repository structure
 
 ```
-├── infra/                     AWS CDK app (buckets, Lambda, IAM, outputs)
-│   └── infra/infra_stack.py
+├── infra/                     AWS CDK app
+│   └── infra/infra_stack.py   Buckets, Lambda, Glue job, IAM roles, outputs
 ├── lambdas/ingest/            Ingest Lambda
 │   ├── handler.py             Date handling, S3 keys, uploads
 │   └── ad_data.py             Generates one day of API-shaped sample data
-├── glue_jobs/                 PySpark jobs for AWS Glue (in progress)
+├── glue_jobs/
+│   └── normalize.py           PySpark job: raw JSON → unified, partitioned Parquet
 ├── pipeline/                  Local pandas prototype
 │   ├── generate_sample_data.py
 │   ├── normalize.py
@@ -190,19 +202,32 @@ docker pull public.ecr.aws/glue/aws-glue-libs:5
 .\scripts\spark-shell.ps1                            # PySpark shell with the repo mounted
 ```
 
+Run the normalize job locally, exactly as Glue runs it:
+```bash
+docker run -it --rm -v "${PWD}:/home/hadoop/workspace" --workdir /home/hadoop/workspace \
+  public.ecr.aws/glue/aws-glue-libs:5 \
+  spark-submit glue_jobs/normalize.py --RAW_PATH data/raw --OUTPUT_PATH data/processed
+```
+
 ### Deploy to AWS
 ```bash
 cd infra
 python -m venv .venv && .venv\Scripts\activate
 pip install -r requirements.txt
 cdk bootstrap        # once per account/region
-cdk deploy           # prints bucket and function names as stack outputs
+cdk deploy           # prints bucket, function and Glue job names as stack outputs
 ```
 
 Backfill history and test ingestion:
 ```bash
 aws s3 sync data/raw s3://<RawBucketOutput>/
 aws lambda invoke --function-name <IngestFunctionName> --payload fileb://event.json out.json
+```
+
+Run the normalize job in AWS and check its status:
+```bash
+aws glue start-job-run --job-name <NormalizeJobName>
+aws glue get-job-runs --job-name <NormalizeJobName> --max-items 1 --query "JobRuns[0].JobRunState"
 ```
 
 Tear everything down (buckets are emptied automatically):
@@ -216,9 +241,9 @@ cdk destroy
 
 - **Grain first.** The table's grain was defined before any code, which makes the duplicate check a one-line rule.
 - **Validate before modeling.** Data quality checks run before data reaches reporting, so problems are caught upstream, not by clients.
-- **Least privilege.** The ingest Lambda can write only to the raw bucket (`grant_write`), and nothing else.
+- **Least privilege.** The ingest Lambda can only write to the raw bucket. The Glue job's role can read raw, read and write processed, and read its own script, with no access to the reports bucket.
 - **Idempotent ingestion.** Deterministic S3 keys mean any day can be safely re-run.
 - **PySpark on Glue 5.0.** The sample data is small, and pandas would handle it, but the pipeline is built so it scales without a rewrite. Compute is kept to Glue's smallest worker configuration to control cost. Glue Python shell was considered and set aside because AWS is steering users away from it.
 - **Prototype, then productionize.** Logic was proven in pandas, then ported to PySpark, and the Spark version was verified to match the prototype's totals to the cent.
+- **Reconcile every environment.** The first cloud run returned 4,049 rows against 4,005 locally. A size-only comparison of the raw bucket against the local copy traced the 44 extra rows to one day ingested by the Lambda in AWS only. After syncing, both environments produce identical output.
 - **Disposable infrastructure.** Buckets are set to delete with the stack, so the full environment can be torn down and rebuilt with one command. In production, data buckets would be retained.
-| revenue_usd | `action_values` item where `action_type` = "purchase" → `value` | `metrics.conversionsValue` | `metrics.total_complete_payment_value` | Meta & TikTok text → float; Google already a number |

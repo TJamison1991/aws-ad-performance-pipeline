@@ -4,7 +4,10 @@ from aws_cdk import (
     CfnOutput,
     aws_lambda as _lambda,
     aws_s3 as s3,
-    Duration
+    Duration,
+    aws_iam as iam,
+    aws_glue as glue,
+    aws_s3_assets as s3_assets
 )
 from constructs import Construct
 
@@ -50,6 +53,45 @@ class AdPipelineStack(Stack):
                 "RAW_BUCKET": self.buckets["raw"].bucket_name
             }
         )
+
+        # Normalize: PySpark job that turns raw JSON into partitioned Parquet
+        normalize_script = s3_assets.Asset(
+            self, "NormalizeScript",
+            path="../glue_jobs/normalize.py",
+        )
+
+        # Assigning the necessary IAM permissions
+        glue_role = iam.Role(
+            self, "GlueJobRole",
+            assumed_by=iam.ServicePrincipal("glue.amazonaws.com"),
+            managed_policies=[
+                iam.ManagedPolicy.from_aws_managed_policy_name("service-role/AWSGlueServiceRole")
+            ],
+        )
+        self.buckets["raw"].grant_read(glue_role)
+        self.buckets["processed"].grant_read_write(glue_role)
+        normalize_script.grant_read(glue_role)
+
+        normalize_job = glue.CfnJob(
+            self,"NormalizeJob",
+            role=glue_role.role_arn,
+            glue_version="5.0",
+            worker_type="G.1X",
+            number_of_workers=2,
+            timeout=15,
+            max_retries=0,
+            command=glue.CfnJob.JobCommandProperty(
+                name="glueetl",
+                python_version="3",
+                script_location=normalize_script.s3_object_url,
+            ),
+            default_arguments={
+                "--RAW_PATH": f"s3://{self.buckets['raw'].bucket_name}",
+                "--OUTPUT_PATH": f"s3://{self.buckets['processed'].bucket_name}/ad_performance",
+            },
+        )
+
+        CfnOutput(self, "NormalizeJobName", value=normalize_job.ref)
 
         self.buckets['raw'].grant_write(ingest_fn)
         CfnOutput(

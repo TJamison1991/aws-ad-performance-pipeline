@@ -26,7 +26,7 @@ flowchart LR
     GN --> PROC[(S3 processed zone<br/>partitioned Parquet)]
     GV --> REP[(S3 reports zone<br/>results + quarantine)]
 
-    PROC --> ATH[Athena + Glue Data Catalog]:::planned
+    PROC --> ATH[Athena + Glue Data Catalog]
     ATH --> TAB[Tableau dashboard]:::planned
     GV --> SNS[SNS alert on failure]:::planned
 
@@ -45,10 +45,11 @@ flowchart LR
 | 1 | CDK stack: three-zone S3 data lake with encryption, SSL-only access, blocked public access, one-command teardown | ✅ Done |
 | 2 | Ingest Lambda writing Hive-partitioned raw JSON; idempotent reruns; 13-week historical backfill (1,092 files) | ✅ Done |
 | 3 | Normalization: prototyped in pandas, ported to PySpark, verified in the official AWS Glue 5.0 Docker image, deployed as a Glue 5.0 job via CDK. Cloud and local output reconciled to the row (4,049 rows) | ✅ Done |
-| 4 | Data quality checks: built and verified locally in pandas | 🔄 Porting to Glue |
-| 5 | Step Functions orchestration, EventBridge schedule, SNS alerts | ⏳ Planned |
-| 6 | Glue Data Catalog, Athena views, Tableau dashboard | ⏳ Planned |
-| 7 | CI with GitHub Actions (unit tests + `cdk synth`) | ⏳ Planned |
+| 4 | Query layer: Glue Data Catalog table with partition projection, Athena workgroup with a per-query cost cap. Athena totals reconciled with local Spark output to the cent | ✅ Done |
+| 5 | Data quality checks: built and verified locally in pandas | 🔄 Porting to Glue |
+| 6 | Step Functions orchestration, EventBridge schedule, SNS alerts | ⏳ Planned |
+| 7 | Athena views and Tableau dashboard | ⏳ Planned |
+| 8 | CI with GitHub Actions (unit tests + `cdk synth`) | ⏳ Planned |
 
 ---
 
@@ -90,6 +91,34 @@ s3://<processed-bucket>/ad_performance/
 ```
 
 Each table gets its own folder (`ad_performance/`) rather than the bucket root, which leaves room for more tables and gives Athena a clean table location.
+
+---
+
+## Querying with Athena
+
+The processed Parquet is registered in the Glue Data Catalog as `ad_pipeline.ad_performance` and queried in the `ad-pipeline` Athena workgroup:
+
+```sql
+SELECT platform,
+       COUNT(*)                   AS row_count,
+       ROUND(SUM(spend_usd), 2)   AS spend,
+       ROUND(SUM(conversions), 2) AS conversions,
+       ROUND(SUM(revenue_usd), 2) AS revenue
+FROM ad_performance
+GROUP BY platform
+ORDER BY platform;
+```
+
+| platform | row_count | spend | conversions | revenue |
+|---|---|---|---|---|
+| google | 1,472 | 89,070.93 | 9,076 | 622,886.17 |
+| meta | 1,476 | 117,868.82 | 4,716 | 308,490.38 |
+| tiktok | 1,101 | 116,245.36 | 2,608 | 170,088.34 |
+
+These totals match the local Spark run exactly, and the 4,049 rows match the Glue job's output count.
+
+- **Partition projection:** Athena works out partition paths from rules in the table definition (`platform` is one of three values, `report_date` is a daily range from the first day of data to `NOW`). New days are queryable as soon as Glue writes them, with no crawler and no `MSCK REPAIR TABLE`.
+- **Cost guardrails:** the workgroup enforces its own settings, writes results to `s3://<reports-bucket>/athena-results/`, and cancels any query that scans more than 10 MB.
 
 ---
 
@@ -160,7 +189,7 @@ The sample data contains realistic problems. The checks found all of them:
 
 ## Tech stack
 
-**AWS:** S3 · Lambda · Glue 5.0 (PySpark) · CloudFormation via CDK · IAM · CloudWatch · *planned:* Step Functions, EventBridge, Athena, SNS
+**AWS:** S3 · Lambda · Glue 5.0 (PySpark) · Glue Data Catalog · Athena · CloudFormation via CDK · IAM · CloudWatch · *planned:* Step Functions, EventBridge, SNS
 **Languages and libraries:** Python 3.13 · PySpark 3.5 · pandas · boto3
 **Tooling:** AWS CDK (Python) · Docker (official AWS Glue 5.0 image) · Git
 
@@ -170,7 +199,7 @@ The sample data contains realistic problems. The checks found all of them:
 
 ```
 ├── infra/                     AWS CDK app
-│   └── infra/infra_stack.py   Buckets, Lambda, Glue job, IAM roles, outputs
+│   └── infra/infra_stack.py   Buckets, Lambda, Glue job, Data Catalog, Athena, IAM roles, outputs
 ├── lambdas/ingest/            Ingest Lambda
 │   ├── handler.py             Date handling, S3 keys, uploads
 │   └── ad_data.py             Generates one day of API-shaped sample data
@@ -230,6 +259,8 @@ aws glue start-job-run --job-name <NormalizeJobName>
 aws glue get-job-runs --job-name <NormalizeJobName> --max-items 1 --query "JobRuns[0].JobRunState"
 ```
 
+Query the results: open the Athena query editor, select the `ad-pipeline` workgroup and the `ad_pipeline` database, and run the query in [Querying with Athena](#querying-with-athena).
+
 Tear everything down (buckets are emptied automatically):
 ```bash
 cdk destroy
@@ -245,5 +276,6 @@ cdk destroy
 - **Idempotent ingestion.** Deterministic S3 keys mean any day can be safely re-run.
 - **PySpark on Glue 5.0.** The sample data is small, and pandas would handle it, but the pipeline is built so it scales without a rewrite. Compute is kept to Glue's smallest worker configuration to control cost. Glue Python shell was considered and set aside because AWS is steering users away from it.
 - **Prototype, then productionize.** Logic was proven in pandas, then ported to PySpark, and the Spark version was verified to match the prototype's totals to the cent.
-- **Reconcile every environment.** The first cloud run returned 4,049 rows against 4,005 locally. A size-only comparison of the raw bucket against the local copy traced the 44 extra rows to one day ingested by the Lambda in AWS only. After syncing, both environments produce identical output.
+- **Reconcile every environment.** The first cloud run returned 4,049 rows against 4,005 locally. A size-only comparison of the raw bucket against the local copy traced the 44 extra rows to one day ingested by the Lambda in AWS only. After syncing, both environments produce identical output, and Athena's totals over the cloud output match the local Spark totals to the cent.
+- **Partition projection over a crawler.** A crawler would add cost and runs, infer types on its own, and leave new days invisible until its next run. Projection keeps the schema explicit in code and makes new partitions available immediately.
 - **Disposable infrastructure.** Buckets are set to delete with the stack, so the full environment can be torn down and rebuilt with one command. In production, data buckets would be retained.

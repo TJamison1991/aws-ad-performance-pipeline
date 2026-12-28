@@ -7,7 +7,8 @@ from aws_cdk import (
     Duration,
     aws_iam as iam,
     aws_glue as glue,
-    aws_s3_assets as s3_assets
+    aws_s3_assets as s3_assets,
+    aws_athena as athena
 )
 from constructs import Construct
 
@@ -54,6 +55,13 @@ class AdPipelineStack(Stack):
             }
         )
 
+        self.buckets['raw'].grant_write(ingest_fn)
+        CfnOutput(
+            self,
+            "IngestFunctionName",
+            value=ingest_fn.function_name
+        )
+
         # Normalize: PySpark job that turns raw JSON into partitioned Parquet
         normalize_script = s3_assets.Asset(
             self, "NormalizeScript",
@@ -93,9 +101,70 @@ class AdPipelineStack(Stack):
 
         CfnOutput(self, "NormalizeJobName", value=normalize_job.ref)
 
-        self.buckets['raw'].grant_write(ingest_fn)
-        CfnOutput(
-            self,
-            "IngestFunctionName",
-            value=ingest_fn.function_name
+        # Creating a glue database to store tables for Athena
+        glue_db = glue.CfnDatabase(
+            self, "AdPipelineDatabase",
+            catalog_id=self.account,
+            database_input=glue.CfnDatabase.DatabaseInputProperty(
+                name="ad_pipeline",
+            ),
         )
+
+        ad_table = glue.CfnTable(
+            self, "AdPerformanceTable",
+            catalog_id=self.account,
+            database_name=glue_db.ref,
+            table_input=glue.CfnTable.TableInputProperty(
+                name="ad_performance",
+                table_type="EXTERNAL_TABLE",
+                partition_keys=[
+                    glue.CfnTable.ColumnProperty(name="platform", type="string"),
+                    glue.CfnTable.ColumnProperty(name="report_date", type="date")
+                ],
+                storage_descriptor=glue.CfnTable.StorageDescriptorProperty(
+                    location=f"s3://{self.buckets['processed'].bucket_name}/ad_performance/",
+                    input_format="org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat",
+                    output_format="org.apache.hadoop.hive.ql.io.parquet.MapredParquetOutputFormat",
+                    serde_info=glue.CfnTable.SerdeInfoProperty(
+                        serialization_library="org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe",
+                    ),
+                    columns=[
+                        glue.CfnTable.ColumnProperty(name="account", type="string"),
+                        glue.CfnTable.ColumnProperty(name="campaign", type="string"),
+                        glue.CfnTable.ColumnProperty(name="ad_group", type="string"),
+                        glue.CfnTable.ColumnProperty(name="impressions", type="int"),
+                        glue.CfnTable.ColumnProperty(name="clicks", type="int"),
+                        glue.CfnTable.ColumnProperty(name="spend_usd", type="double"),
+                        glue.CfnTable.ColumnProperty(name="conversions", type="double"),
+                        glue.CfnTable.ColumnProperty(name="revenue_usd", type="double"),                             
+                    ],
+                ),
+                parameters={
+                    "classification": "parquet",
+                    "projection.enabled": "true",
+                    "projection.platform.type": "enum",
+                    "projection.platform.values": "meta,google,tiktok",
+                    "projection.report_date.type": "date",
+                    "projection.report_date.format": "yyyy-MM-dd",
+                    "projection.report_date.range": "2026-08-17,NOW",
+                    "projection.report_date.interval": "1",
+                    "projection.report_date.interval.unit": "DAYS",
+                },
+            ),
+        )
+
+        athena_workgroup = athena.CfnWorkGroup(
+            self, "AdPipelineWorkGroup",
+            name="ad-pipeline",
+            recursive_delete_option=True,
+            work_group_configuration=athena.CfnWorkGroup.WorkGroupConfigurationProperty(
+                enforce_work_group_configuration=True,
+                publish_cloud_watch_metrics_enabled=True,
+                bytes_scanned_cutoff_per_query=10_000_000,
+                result_configuration=athena.CfnWorkGroup.ResultConfigurationProperty(
+                    output_location=f"s3://{self.buckets['reports'].bucket_name}/athena-results/",
+                ),
+            ),
+        )
+
+        CfnOutput(self, "AthenaWorkGroupName", value=athena_workgroup.ref)

@@ -25,6 +25,32 @@ def check_duplicates(df: DataFrame) -> DataFrame:
     dupes = counted.filter(F.col("n") > 1)
     return dupes.drop("n")
 
+def daily_totals(df: DataFrame) -> DataFrame:
+    deduped = df.dropDuplicates(GRAIN)
+    return deduped.groupBy("report_date", "platform", "account").agg(
+        F.sum("impressions").alias("impressions"),
+        F.sum("clicks").alias("clicks"),
+        F.sum("spend_usd").alias("spend_usd"),
+        F.sum("conversions").alias("conversions"),
+        F.sum("revenue_usd").alias("revenue_usd")
+    )
+
+def check_silent_spend(df: DataFrame) -> DataFrame:
+    totals = daily_totals(df)
+    return totals.filter((F.col("spend_usd") > 0) & (F.col("conversions") == 0) & (F.col("revenue_usd") == 0))
+
+def check_reconciliation(df: DataFrame) -> bool:
+    w = Window.partitionBy(*GRAIN).orderBy("spend_usd")
+    numbered = df.withColumn('rn', F.row_number().over(w))
+    extras = numbered.filter(F.col('rn') > 1)
+    total_spend = df.agg(F.sum("spend_usd")).first()[0]
+    extras_spend = extras.agg(F.sum("spend_usd")).first()[0] or 0
+    actual = daily_totals(df).agg(F.sum("spend_usd")).first()[0]
+
+    expected = total_spend - extras_spend
+    print(f"extras spend: {extras_spend:.2f}")
+    return abs(actual - expected) < .01
+
 def main():
     args = getResolvedOptions(sys.argv, ["PROCESSED_PATH", "REPORTS_PATH"])
     spark = SparkSession.builder.getOrCreate()
@@ -36,9 +62,11 @@ def main():
         ("negative_values", check_negative_values),
         ("clicks_exceed_impressions", check_clicks_exceed_impressions),
         ("null_grain", check_nulls_grain),
-        ("duplicates", check_duplicates)  
+        ("duplicates", check_duplicates),
+        ("silent_spend", check_silent_spend)  
     ]:
         print(f"{name}: {check(df).count()} rows flagged")
+    print(f"reconciliation passes: {check_reconciliation(df)}")
 
 if __name__=="__main__":
     main()

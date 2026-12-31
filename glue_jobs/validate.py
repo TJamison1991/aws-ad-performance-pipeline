@@ -51,6 +51,23 @@ def check_reconciliation(df: DataFrame) -> bool:
     print(f"extras spend: {extras_spend:.2f}")
     return abs(actual - expected) < .01
 
+def check_missing_days(df: DataFrame) -> DataFrame:
+    # 1. Every date from first to last
+    bounds = df.agg(F.min("report_date").alias("low"), F.max("report_date").alias("high"))
+    dates = bounds.select(F.explode(F.sequence("low", "high")).alias("report_date"))
+
+    # 2. Every platform and account
+    platforms = df.select("platform").distinct()
+    accounts = df.select("account").distinct()
+
+    # 3. Every combo that should exist
+    expected = dates.crossJoin(platforms).crossJoin(accounts)
+
+    # 4. What actually exists, and what's missing
+    actual = df.select("report_date", "platform", "account").distinct()
+    return expected.join(actual, on=["report_date", "platform", "account"], how="left_anti")
+
+
 def main():
     args = getResolvedOptions(sys.argv, ["PROCESSED_PATH", "REPORTS_PATH"])
     spark = SparkSession.builder.getOrCreate()
@@ -63,7 +80,8 @@ def main():
         ("clicks_exceed_impressions", check_clicks_exceed_impressions),
         ("null_grain", check_nulls_grain),
         ("duplicates", check_duplicates),
-        ("silent_spend", check_silent_spend)  
+        ("silent_spend", check_silent_spend),
+        ("missing_days", check_missing_days)  
     ]:
         print(f"{name}: {check(df).count()} rows flagged")
     print(f"reconciliation passes: {check_reconciliation(df)}")

@@ -41,8 +41,8 @@ def check_silent_spend(df: DataFrame) -> DataFrame:
 
 def check_reconciliation(df: DataFrame) -> bool:
     w = Window.partitionBy(*GRAIN).orderBy("spend_usd")
-    numbered = df.withColumn('rn', F.row_number().over(w))
-    extras = numbered.filter(F.col('rn') > 1)
+    numbered = df.withColumn("rn", F.row_number().over(w))
+    extras = numbered.filter(F.col("rn") > 1)
     total_spend = df.agg(F.sum("spend_usd")).first()[0]
     extras_spend = extras.agg(F.sum("spend_usd")).first()[0] or 0
     actual = daily_totals(df).agg(F.sum("spend_usd")).first()[0]
@@ -67,6 +67,17 @@ def check_missing_days(df: DataFrame) -> DataFrame:
     actual = df.select("report_date", "platform", "account").distinct()
     return expected.join(actual, on=["report_date", "platform", "account"], how="left_anti")
 
+def check_spend_spike(df: DataFrame) -> DataFrame:
+    totals = daily_totals(df)
+    w = Window.partitionBy("platform", "account").orderBy("report_date").rowsBetween(-14, -1)
+    with_baseline = (
+        totals.withColumn("baseline", F.avg("spend_usd").over(w))
+              .withColumn("history_days", F.count("spend_usd").over(w))
+    )
+    return with_baseline.filter(
+        (F.col("history_days") == 14) & (F.col("spend_usd") > 1.5 * F.col("baseline"))
+    )
+
 
 def main():
     args = getResolvedOptions(sys.argv, ["PROCESSED_PATH", "REPORTS_PATH"])
@@ -81,7 +92,8 @@ def main():
         ("null_grain", check_nulls_grain),
         ("duplicates", check_duplicates),
         ("silent_spend", check_silent_spend),
-        ("missing_days", check_missing_days)  
+        ("missing_days", check_missing_days),
+        ("spend_spike", check_spend_spike)  
     ]:
         print(f"{name}: {check(df).count()} rows flagged")
     print(f"reconciliation passes: {check_reconciliation(df)}")
